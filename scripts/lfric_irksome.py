@@ -336,12 +336,11 @@ def lfric_forms(
     # Use the weak equation of state Pi**a = (R/p0) rho theta. Subtract
     # the reference equation and scale by Pi_b**a, which is cellwise constant.
     exponent = scales.parameters.exner_exponent
-    exner_change = exner - exner_b
-    theta_change = theta - theta_b
-    eos_weight = scales.scaled_gas_constant / exner_b**exponent
-    rho_theta_change = (rho - rho_b) * theta + rho_b * theta_change
+    exner_power_b = exner_b**exponent
+    eos_weight = scales.scaled_gas_constant / exner_power_b
     F_eos = inner(
-        (1 + exner_change / exner_b)**exponent - 1 - eos_weight * rho_theta_change,
+        (exner**exponent - exner_power_b) / exner_power_b
+        - eos_weight * (rho * theta - rho_b * theta_b),
         sigma,
     ) * dx
     Jp_eos = inner(
@@ -353,8 +352,8 @@ def lfric_forms(
     # exactly at the hydrostatic equilibrium.
     F = (
         time_and_rotation
-        + pressure_gradient(theta, exner_change)
-        + pressure_gradient(theta_change, exner_b)
+        + pressure_gradient(theta, exner)
+        - pressure_gradient(theta_b, exner_b)
         + density_transport(rho)
         + temperature_transport(theta)
         + velocity_advection
@@ -422,6 +421,8 @@ def lfric_stepper(
         "mat_type": "matfree",
         "pmat_type": "aij",
         "snes_type": "newtonls",
+        # Accept roundoff in the reference-scaled residual at equilibrium.
+        "snes_atol": 1e-16,
         "snes_converged_reason": None,
         # The fixed background and timestep allow one factorization per run.
         "snes_lag_preconditioner": -2,
