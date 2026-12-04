@@ -331,7 +331,7 @@ def lfric_forms(
     coriolis_vector = 2 * scales.time * as_vector(rotation)
 
     F_time = (inner(Dt(u), v) + inner(Dt(rho), q) + inner(Dt(theta), w)) * dx
-    # Name the mesh: the integrand simplifies to zero without rotation.
+    # use dx(mesh) to avoid 0*dx
     F_coriolis = inner(cross(coriolis_vector, u), v) * dx(domain=mesh)
 
     def F_pressure(temperature, pressure):
