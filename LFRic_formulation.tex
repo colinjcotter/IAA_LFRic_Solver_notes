@@ -1,0 +1,127 @@
+\documentclass{article}
+\usepackage[nosumlimits]{amsmath}
+\usepackage{amssymb,amsthm,MnSymbol,color}
+\def\MM#1{\boldsymbol{#1}}
+\newcommand{\pp}[2]{\frac{\partial #1}{\partial #2}} 
+\newcommand{\dede}[2]{\frac{\delta #1}{\delta #2}}
+\newcommand{\dd}[2]{\frac{\diff#1}{\diff#2}}
+\newcommand{\dt}[1]{\diff\!#1}
+\def\MM#1{\boldsymbol{#1}}
+\DeclareMathOperator{\diff}{d}
+\DeclareMathOperator{\DIV}{DIV}
+\DeclareMathOperator{\D}{D}
+\usepackage{amscd}
+\usepackage{natbib}
+\bibliographystyle{elsarticle-harv}
+\usepackage{helvet}
+\usepackage{amsfonts}
+\renewcommand{\familydefault}{\sfdefault} %% Only if the base font of the docume
+\newcommand{\vecx}[1]{\MM{#1}}
+\newtheorem{theorem}{Theorem}
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{lemma}[theorem]{Lemma}
+\newcommand{\code}[1]{{\ttfamily #1}} 
+\usepackage[margin=2cm]{geometry}
+\newcommand{\jump}[1]{\left[\!\!\left[ #1 \right]\!\!\right]}
+
+\usepackage{fancybox}
+\begin{document}
+\title{LFRic iterative solver notes}
+\author{All of us}
+\maketitle
+
+FE spaces:
+\begin{itemize}
+\item Velocity Hdiv space - $V$ with Dirichlet boundary conditions $u\cdot n=0$
+  on all surfaces.
+\item pressure/density DG space - $Q$
+\item temperature space - $T$ (DG in horizontal, CG in vertical)
+\end{itemize}
+
+The LFRic formulation solves for perturbation quantities of type
+velocity $u'$, pressure $\Pi'$, density $\rho'$, (potential)
+temperature $\theta'$, with $(u',\Pi',\rho',\theta')\in V\times
+Q\times Q\times T$, and also involves background coefficients
+$\theta^*\in T$, $\rho^*\in Q$.
+
+We write residuals fed to the linear solver as
+\[
+R_{{u}}[{w}] = 0, \quad \forall{w}\in V, \quad
+R_\rho[\phi]=0, \quad \forall\phi\in Q, \quad
+R_\theta[\gamma]=0, \quad \forall\gamma\in T,
+R_\Pi[\gamma]=0, \quad \forall\gamma\in Q.
+\]
+We also define residual functions, e.g.
+\[
+\langle \phi, r_\rho \rangle = R_\rho[\phi], \quad
+\forall\phi\in Q, \quad
+\langle \gamma, r_\theta \rangle = R_\theta[\gamma], \quad
+\forall\gamma\in T.
+\]
+These are obtained by solving mass matrices from the residuals.
+
+The coupled system is
+\begin{align}
+\langle {w},{u}' \rangle + \alpha\Delta t \langle {w},2{\Omega}\times{u}'\rangle
+- \alpha\Delta t c_p\langle \nabla\cdot(\theta^*{w}),\Pi'\rangle 
++ {\alpha\Delta t c_p\llangle \jump{{w}\theta^*},\{\Pi'\}\rrangle}
+& \nonumber \\
+- \alpha\Delta t c_p\langle \nabla\cdot(\theta'{w}),\Pi^*\rangle 
++ {\alpha\Delta t c_p\llangle \jump{{w}\theta'}
+  ,\{\Pi^*\}\rrangle} & = -R_{u}[w], \quad \forall w\in V,
+\\
+\label{eq:rho}
+\langle \phi,\rho'\rangle  - \alpha\Delta t \nabla\phi,(\rho^*{u}')\rangle
++ \alpha\Delta t \llangle \jump{\phi}, {u}'\{\rho^*\}\rrangle
+&=
+-R_{\rho}[\phi], \quad \forall \phi \in Q, \\
+\label{eq:theta}
+\langle \gamma, \theta' \rangle -
+\langle \nabla\cdot(\gamma u'), \theta^*\rangle
++ \llangle \jump{\gamma u'}, \{\theta^*\} \rrangle
+& = -R_{\theta}[\gamma], \quad \forall \gamma \in  T, \\
+\label{eq:pi}
+\langle \psi,
+\frac{1-\kappa}{\kappa}\frac{\Pi'}{\Pi^*} - 
+\frac{\theta'}{\theta^*} - \frac{\rho'}{\rho^*}\rangle & = R_{\Pi}[\psi], \quad
+\forall \psi \in Q.
+\end{align}
+Here, $\alpha \geq 1/2$ is the timestepping offset parameter, $\Delta t$
+is the timestep, $c_p$ is a thermodynamic constant (specific heat capacity at constant pressure),
+$\kappa$ is another thermodynamic constant (isentropic expansion factor / heat capacity ratio),
+$\langle,\rangle$
+is the usual $L^2$ inner product defined by integrating over the problem
+domain, $\llangle,\rrangle$ is the $L^2$ inner product defined by integrating
+over interior facets, $\{\Psi\}$ indicates the facet average of the
+quantity $\Psi$, $\jump{w}=w^+\cdot n^+ + w^-\cdot n^-$ for vector field
+quantities $w$ and $\jump{\phi}=\phi^+n^+ + \phi^-n^-$ for scalar field
+quantities $\phi$.
+
+The LFRic preconditioning strategy is to eliminate $\theta'$, forming
+an approximate Schur complement by substituting $\theta' = r_\theta -
+\alpha\Delta t V(u)\cdot \nabla \theta^*$ into the
+form for $u$, where $V(u)=(u\cdot \hat{k})\hat{k}$ is the projection
+to the vertical component and
+$k$ is the ``up'' direction ($\hat{z}$ for
+cartesian geometry or $(x,y,z)/|x,y,z|)$ on the sphere. Then $u'$ and
+$\rho'$ are also eliminated, and the resulting Schur complement is
+further approximated by lumping the matrix in the velocity-velocity
+block. The $\nabla\Pi^*$ terms are also restricted to the vertical
+component before forming the approximate Schur complement, i.e. 
+\[
+- \alpha\Delta t c_p\langle \nabla\cdot(\theta'{w}),\Pi^*\rangle 
++ {\alpha\Delta t c_p\llangle \jump{{w}\theta'}
+  ,\{\Pi^*\}\rrangle}
+\]
+is replaced by
+\[
+- \alpha\Delta t c_p\langle \nabla\cdot(\theta'{V(w)}),\Pi^*\rangle 
++ {\alpha\Delta t c_p\llangle \jump{{V(w)}\theta'}
+  ,\{\Pi^*\}\rrangle}.
+\]
+This produces the ``Helmholtz'' system for the pressure $\Pi'$,
+which is approximately solved by one or more multigrid sweeps using
+line smoothers (can be implemented in Firedrake using ASM with single
+column patches).
+
+\end{document}
