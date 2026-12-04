@@ -1,7 +1,7 @@
 """Run the nonlinear dry compressible Euler equations with Irksome.
 
-Solve for perturbations (u', rho', theta', exner') about a hydrostatic
-background (rho*, theta*, exner*). Use the vector-invariant momentum
+Advance the total fields (u, rho, theta, exner) from a warm bubble on a
+hydrostatic background (rho*, theta*, exner*). Use the vector-invariant momentum
 equation and weak equation of state of Melvin et al. (2019,
 doi:10.1002/qj.3501, sections 2 and 4.4), with centred facet fluxes in a
 semi-discrete finite element residual. A stiffly accurate Runge–Kutta
@@ -28,11 +28,13 @@ reference_pressure / (gas_constant * theta_background). Inputs and printed
 output stay in SI units. The solver balances the equation residuals using
 the reference scales in either case.
 Select -method radau (default), alexander or backward_euler.
-For Radau IIA, -stages sets the number of stages.
+For Radau IIA, -stages sets the number of stages (default 1).
 Set -amplitude 0 for a state at rest. Set -rotation to a comma-separated
 vector in rad/s. The physical options are -gravity, -cp, -gas_constant,
--reference_pressure and -theta_background. Prefix solver options with
--lfric_, for example -lfric_ksp_monitor.
+-reference_pressure and -theta_background. Add -pvd to write the
+total fields to output/lfric_irksome.pvd, using the simulation's
+mesh and field scales and recording time in seconds. Prefix solver
+options with -lfric_, for example -lfric_ksp_monitor.
 """
 
 from firedrake import *
@@ -257,7 +259,7 @@ def lfric_forms(
     Parameters
     ----------
     state : firedrake.Function
-        Perturbation on the space returned by :func:`lfric_space`, in units of `scales`.
+        Total fields on the space returned by :func:`lfric_space`, in units of `scales`.
     background : tuple[firedrake.Function, firedrake.Function, firedrake.Function]
         Background density, potential temperature and Exner pressure from
         :func:`hydrostatic_background`.
@@ -323,16 +325,6 @@ def lfric_forms(
             + inner(avg(temperature), jump(w * u, normal)) * dS_vh
         )
 
-    # Subtract the discrete background pressure force so the hydrostatic
-    # reference is an exact equilibrium of the perturbation equations.
-    linear_dynamics = (
-        time_and_rotation
-        + pressure_gradient(theta_b, exner)
-        + pressure_gradient(theta, exner_b)
-        + density_transport(rho_b)
-        + temperature_transport(theta_b)
-    )
-
     # Use the cell curl with its centred tangential jump correction for
     # vorticity, and integrate the kinetic energy gradient by parts.
     circulation_test = cross(u, v)
@@ -344,24 +336,40 @@ def lfric_forms(
     # Use the weak equation of state Pi**a = (R/p0) rho theta. Subtract
     # the reference equation and scale by Pi_b**a, which is cellwise constant.
     exponent = scales.parameters.exner_exponent
-    relative_exner = exner / exner_b
+    exner_change = exner - exner_b
+    theta_change = theta - theta_b
     eos_weight = scales.scaled_gas_constant / exner_b**exponent
-    linear_thermodynamics = eos_weight * (rho_b * theta + rho * theta_b)
+    rho_theta_change = (rho - rho_b) * theta + rho_b * theta_change
     F_eos = inner(
-        (1 + relative_exner)**exponent - 1 - linear_thermodynamics - eos_weight * rho * theta,
+        (1 + exner_change / exner_b)**exponent - 1 - eos_weight * rho_theta_change,
         sigma,
     ) * dx
-    Jp_eos = inner(exponent * relative_exner - linear_thermodynamics, sigma) * dx
+    Jp_eos = inner(
+        exponent * exner / exner_b - eos_weight * (rho_b * theta + rho * theta_b),
+        sigma,
+    ) * dx
 
+    # Subtract the discrete background pressure force to balance gravity
+    # exactly at the hydrostatic equilibrium.
     F = (
-        linear_dynamics
-        + pressure_gradient(theta, exner)
+        time_and_rotation
+        + pressure_gradient(theta, exner_change)
+        + pressure_gradient(theta_change, exner_b)
         + density_transport(rho)
         + temperature_transport(theta)
         + velocity_advection
         + F_eos
     )
-    Jp = linear_dynamics + Jp_eos
+    # Irksome differentiates this form with respect to the stage unknowns.
+    # The resulting operator uses the fixed hydrostatic coefficients.
+    Jp = (
+        time_and_rotation
+        + pressure_gradient(theta_b, exner)
+        + pressure_gradient(theta, exner_b)
+        + density_transport(rho_b)
+        + temperature_transport(theta_b)
+        + Jp_eos
+    )
     return F, Jp
 
 
@@ -380,7 +388,7 @@ def lfric_stepper(
     Parameters
     ----------
     state : firedrake.Function
-        Initial perturbation to update in place, in units of `scales`.
+        Initial total fields to update in place, in units of `scales`.
     background : tuple[firedrake.Function, firedrake.Function, firedrake.Function]
         Background density, potential temperature and Exner pressure.
     scales : ReferenceScales
@@ -414,7 +422,12 @@ def lfric_stepper(
         "mat_type": "matfree",
         "pmat_type": "aij",
         "snes_type": "newtonls",
+        "snes_converged_reason": None,
+        # The fixed background and timestep allow one factorization per run.
+        "snes_lag_preconditioner": -2,
+        "snes_lag_preconditioner_persists": True,
         "ksp_type": "gmres",
+        "ksp_converged_reason": None,
         "pc_type": "lu",
         "pc_factor_mat_solver_type": "mumps",
     }
@@ -434,12 +447,12 @@ def set_initial_condition(
     scales: ReferenceScales,
     amplitude: float,
 ) -> None:
-    """Set the initial perturbation: a warm bubble at rest with no Exner pressure perturbation.
+    """Initialise total fields with a warm bubble at rest and hydrostatic Exner pressure.
 
     Parameters
     ----------
     state : firedrake.Function
-        Mixed perturbation to initialize in units of `scales`.
+        Total fields to initialise in units of `scales`.
     background : tuple[firedrake.Function, firedrake.Function, firedrake.Function]
         Background density, potential temperature and Exner pressure.
     distance : ufl.core.expr.Expr
@@ -449,19 +462,22 @@ def set_initial_condition(
     amplitude : float
         Half the peak potential temperature perturbation in kelvin.
     """
-    state.assign(0)
-    rho = state.sub(1)
-    theta = state.sub(2)
-    rho_b, _, exner_b = background
-    perturbation = conditional(distance <= 1.0, amplitude * (1.0 + cos(pi * distance)), 0.0)
-    theta.interpolate(perturbation / scales.temperature)
+    velocity, rho, theta, exner = state.subfunctions
+    rho_b, theta_b, exner_b = background
+    velocity.assign(0.0)
+    exner.assign(exner_b)
+    if amplitude == 0.0:
+        rho.assign(rho_b)
+        theta.assign(theta_b)
+        return
 
-    # At fixed Exner pressure, rho' is proportional to the cell mean of
-    # theta'. Recover the background mean from its weak equation of state
-    # so the density perturbation vanishes exactly when theta' vanishes.
-    theta_b_mean = exner_b**scales.parameters.exner_exponent / (scales.scaled_gas_constant * rho_b)
+    bubble = conditional(distance <= 1.0, amplitude * (1.0 + cos(pi * distance)), 0.0)
+    theta.interpolate(theta_b + bubble / scales.temperature)
+
+    # At fixed Exner pressure the weak equation of state determines the
+    # cellwise density from the mean of the total potential temperature.
     theta_mean = project(theta, rho.function_space())
-    rho.interpolate(-rho_b * theta_mean / (theta_b_mean + theta_mean))
+    rho.interpolate(exner_b**scales.parameters.exner_exponent / (scales.scaled_gas_constant * theta_mean))
 
 
 def main() -> None:
@@ -498,7 +514,7 @@ def main() -> None:
         raise ValueError("The hydrostatic Exner pressure must stay positive throughout the domain.")
 
     if method == "radau":
-        tableau = RadauIIA(options.getInt("stages", 2))
+        tableau = RadauIIA(options.getInt("stages", 1))
     elif method == "alexander":
         tableau = Alexander()
     elif method == "backward_euler":
@@ -556,10 +572,16 @@ def main() -> None:
     t = Constant(0.0)
     dt = Constant(timestep / time_scale)
     stepper = lfric_stepper(state, background, scales, rotation, t, dt, tableau, reference_scales)
-    u = state.sub(0)
-    rho = state.sub(1)
+    fields = state.subfunctions
+    u, rho = fields[:2]
+    output = None
+    if options.getBool("pvd", False):
+        names = ("velocity", "density", "potential_temperature", "exner")
+        for field, name in zip(fields, names):
+            field.rename(name)
+        output = VTKFile("output/lfric_irksome.pvd", comm=mesh.comm)
+        output.write(*fields, time=0.0)
     volume = assemble(Constant(1.0) * dx(domain=mesh))
-    background_mass = assemble(background[0] * dx)
     initial_mass = assemble(rho * dx)
     PETSc.Sys.Print(
         f"{geometry} geometry, {layers} layers, {type(tableau).__name__} with {tableau.num_stages} stages, "
@@ -568,11 +590,14 @@ def main() -> None:
     )
     for step in range(1, steps + 1):
         stepper.advance()
-        t.assign(step * timestep / time_scale)
-        relative_mass_change = (assemble(rho * dx) - initial_mass) / background_mass
+        time_seconds = step * timestep
+        t.assign(time_seconds / time_scale)
+        if output is not None:
+            output.write(*fields, time=time_seconds)
+        relative_mass_change = (assemble(rho * dx) - initial_mass) / initial_mass
         rms_speed = speed_scale * norm(u) / volume**0.5
         PETSc.Sys.Print(
-            f"t = {step * timestep:g} s   RMS speed = {rms_speed:.6e} m/s   "
+            f"t = {time_seconds:g} s   RMS speed = {rms_speed:.6e} m/s   "
             f"relative mass change = {relative_mass_change:+.2e}",
             comm=mesh.comm,
         )
