@@ -20,9 +20,11 @@ from lfric_irksome import (
     hydrostatic_profile,
     lfric_boundary_conditions,
     lfric_forms,
+    lfric_schur_solver_parameters,
     lfric_solver_parameters,
     lfric_space,
     lfric_stepper,
+    set_initial_condition,
 )
 
 
@@ -238,3 +240,47 @@ def test_manufactured_solution_unit_invariance():
     units = (float(scales.speed), float(scales.density), float(scales.temperature), 1.0)
     for si, nd, unit in zip(si_total, nd_total, units):
         assert si == pytest.approx(nd * unit * math.sqrt(volume), rel=1e-6)
+
+
+@pytest.mark.parametrize("stages", [1, 2])
+def test_schur_complement_preconditioner_gives_lu_solution(stages):
+    """A step preconditioned by multigrid on the Helmholtz operator matches a step preconditioned by LU.
+
+    The preconditioner changes only the Krylov iterations, so both
+    steps solve the same stage equations to the Newton tolerance.
+    """
+    parameters = AtmosphereParameters()
+    scales = ReferenceScales(parameters)
+    width = 1000.0
+    depth = 1500.0
+    hierarchy = ExtrudedMeshHierarchy(
+        MeshHierarchy(PeriodicRectangleMesh(2, 2, width, width, quadrilateral=True), 1),
+        depth, base_layer=4, refinement_ratio=1,
+    )
+    mesh = hierarchy[-1]
+    x = SpatialCoordinate(mesh)
+    space = lfric_space(mesh)
+    background = hydrostatic_background(space, x[2], scales, 0.01)
+    distance = sqrt(((x[0] - width / 2)**2 + (x[1] - width / 2)**2) / (width / 4)**2
+                    + ((x[2] - depth / 3) / (depth / 6))**2)
+    rotation = (0.0, 0.0, 7.292e-5)
+    dt = Constant(5.0)
+    states = []
+    for schur_complement in (True, False):
+        t = Constant(0.0)
+        state = Function(space)
+        set_initial_condition(state, background, distance, scales, 1.0)
+        F, Jp = lfric_forms(state, background, scales, rotation)
+        solver_parameters = lfric_schur_solver_parameters(stages) if schur_complement else lfric_solver_parameters
+        solver_parameters = {**solver_parameters, "snes_rtol": 1e-12}
+        stepper = lfric_stepper(
+            state, F, Jp, t, dt, RadauIIA(stages), lfric_boundary_conditions(space),
+            solver_parameters, EnergyNormConvergence(space, background, scales, dt),
+            schur_complement=schur_complement,
+        )
+        stepper.advance()
+        states.append(state)
+
+    schur, lu = states
+    for field_schur, field_lu in zip(schur.subfunctions, lu.subfunctions):
+        assert errornorm(field_lu, field_schur) <= 1e-8 * norm(field_lu)

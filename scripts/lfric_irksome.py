@@ -7,8 +7,9 @@ doi:10.1002/qj.3501, sections 2 and 4.4), with centred facet fluxes in a
 semi-discrete finite element residual. A stiffly accurate Runge–Kutta
 method enforces the nonlinear equation of state at the end of each step.
 Newton's method applies the exact stage Jacobian matrix-free. GMRES is
-preconditioned by the Jacobian at the resting hydrostatic background,
-factorized once per run. Newton stops on the dual norm of the stage
+preconditioned by the Jacobian at the resting hydrostatic background, either
+by a Schur complement factorization in which multigrid solves for the Exner
+pressure, or by an LU factorization. Newton stops on the dual norm of the stage
 residual in the background energy inner product, so the stopping test is the
 same whatever units the fields are stored in. Maynard et al. (2020, doi:10.1002/qj.3880,
 section 3.3) linearise about a resting reference state in the same way.
@@ -23,7 +24,12 @@ sphere.
     python lfric_irksome.py -geometry cartesian -cells 6 -width 1000
     python lfric_irksome.py -geometry sphere -refinement 1 -radius 6371220
 
-Both accept -layers, -height, -dt, -steps and -amplitude.
+Both accept -layers, -height, -dt, -steps and -amplitude. -cells and
+-refinement set the finest mesh, and -levels (default 1) sets how many times
+multigrid coarsens it horizontally; the layers are not coarsened.
+Select -preconditioner schur (default), which preconditions the Exner pressure
+Schur complement by multigrid on the LFRic Helmholtz operator, or lu, which
+factorizes the Jacobian at rest.
 The background potential temperature has a constant buoyancy frequency
 set by -brunt_vaisala in 1/s (default 0.01); 0 gives an isentropic background.
 Add -nondimensional to solve for variables divided by reference scales:
@@ -43,6 +49,7 @@ tolerance -lfric_snes_atol is relative to the background energy norm.
 """
 
 import math
+from functools import partial
 
 import numpy
 from firedrake import *
@@ -50,7 +57,7 @@ from irksome import Alexander, BackwardEuler, Dt, RadauIIA, TimeStepper
 from irksome.stage_value import StageValueTimeStepper
 from irksome.tableaux.ButcherTableaux import ButcherTableau
 from irksome.tools import IA
-from ufl import Form
+from ufl import BaseForm, Form, ZeroBaseForm
 from ufl import FunctionSpace as UFLFunctionSpace
 from ufl.core.expr import Expr
 
@@ -505,6 +512,46 @@ class EnergyNormConvergence:
         return reasons.CONVERGED_ITERATING
 
 
+def block(J: Form, rows: tuple[int, ...], columns: tuple[int, ...]) -> BaseForm:
+    """Return the block of `J` in the fields `rows` and `columns`, on the whole stage space.
+
+    Fields are numbered as in :func:`lfric_space`, so that field i of the
+    stage space is field i % 4: 0 velocity, 1 density, 2 potential
+    temperature and 3 Exner pressure. The block is zero outside these fields.
+    """
+    v, w = J.arguments()
+    restricted = {
+        a: as_vector([
+            part[k] if i % 4 in fields else 0
+            for i, part in enumerate(split(a)) for k in numpy.ndindex(part.ufl_shape)
+        ])
+        for a, fields in ((v, rows), (w, columns))
+    }
+    J_block = replace(J, restricted)
+    return ZeroBaseForm(J.arguments()) if J_block.empty() else J_block
+
+
+def lfric_schur_complement(J_stage: Form, bcs: list[DirichletBC]) -> BaseForm:
+    """Return `J_stage` with the Helmholtz operator H of LFRic in its Exner pressure block.
+
+    The fields are velocity u, T = (density, potential temperature) and
+    Exner pressure P. D(A) is the inverse of the row sums of A. PCFIELDSPLIT
+    with ``pc_fieldsplit_schur_precondition a11`` preconditions the Schur
+    complement of P by H, and multigrid rediscretizes H on each level
+    (Maynard et al. 2020, doi:10.1002/qj.3880, section 3.3).
+    """
+    u, T, P = (0,), (1, 2), (3,)
+    J = {(X, Y): block(J_stage, X, Y) for X in (u, T, P) for Y in (u, T, P)}
+    D = partial(DiagonalInverseMatrix, bcs=bcs, lumped=True)
+
+    J1_uu = J[u, u] - J[u, T] @ D(J[T, T]) @ J[T, u]
+    J1_uP = J[u, P] - J[u, T] @ D(J[T, T]) @ J[T, P]
+    J1_Pu = J[P, u] - J[P, T] @ D(J[T, T]) @ J[T, u]
+    J1_PP = J[P, P] - J[P, T] @ D(J[T, T]) @ J[T, P]
+    H = J1_PP - J1_Pu @ D(J1_uu) @ J1_uP
+    return J_stage - J[P, P] + H
+
+
 # Newton with the exact Jacobian applied matrix-free, preconditioned by an LU
 # factorization of the Jacobian of Jp. The tolerances are for EnergyNormConvergence.
 lfric_solver_parameters = {
@@ -524,6 +571,75 @@ lfric_solver_parameters = {
 }
 
 
+def lfric_schur_solver_parameters(num_stages: int) -> dict:
+    """Return solver options that precondition the Exner pressure Schur complement by multigrid.
+
+    Newton applies the exact stage Jacobian matrix-free. GMRES is
+    preconditioned by a Schur complement factorization that splits the
+    Exner pressure of every stage from the other fields. The preconditioning
+    operator is from :func:`lfric_schur_complement`, so the Schur complement
+    is preconditioned by the Helmholtz operator H. One multigrid V-cycle
+    approximates the inverse of H. It uses H, rediscretized on the horizontally
+    coarsened meshes, on every level, and smooths with vertical line
+    relaxation: each patch is one column of cells. The other fields are
+    preconditioned by an incomplete LU factorization of their block of the
+    Jacobian at rest.
+
+    Parameters
+    ----------
+    num_stages : int
+        Number of Runge–Kutta stages.
+
+    Returns
+    -------
+    dict
+        PETSc options for the stage solver. The tolerances are for :class:`EnergyNormConvergence`.
+    """
+    fields = range(4 * num_stages)
+    other = ",".join(str(i) for i in fields if i % 4 != 3)
+    exner = ",".join(str(i) for i in fields if i % 4 == 3)
+    return {
+        "mat_type": "matfree",
+        "pmat_type": "aij",
+        "snes_type": "newtonls",
+        "snes_atol": 1e-14,
+        "snes_converged_reason": None,
+        "snes_lag_preconditioner": -2,
+        "snes_lag_preconditioner_persists": True,
+        "ksp_type": "gmres",
+        "ksp_converged_reason": None,
+        "pc_type": "fieldsplit",
+        "pc_fieldsplit_type": "schur",
+        "pc_fieldsplit_schur_fact_type": "full",
+        "pc_fieldsplit_schur_precondition": "a11",
+        "pc_fieldsplit_0_fields": other,
+        "pc_fieldsplit_1_fields": exner,
+        "fieldsplit_0": {
+            "ksp_type": "preonly",
+            "pc_type": "bjacobi",
+            "sub_pc_type": "ilu",
+        },
+        "fieldsplit_1": {
+            "ksp_type": "preonly",
+            "pc_type": "mg",
+            # Use H, not the Exner pressure block of the Jacobian, on every level.
+            "pc_use_amat": False,
+            "mg_levels": {
+                "ksp_type": "chebyshev",
+                "ksp_max_it": 2,
+                "pc_type": "python",
+                "pc_python_type": "firedrake.ASMLinesmoothPC",
+                "pc_linesmooth_codims": "0",
+            },
+            "mg_coarse": {
+                "ksp_type": "preonly",
+                "pc_type": "lu",
+                "pc_factor_mat_solver_type": "mumps",
+            },
+        },
+    }
+
+
 def lfric_stepper(
     state: Function,
     F: Form,
@@ -534,6 +650,7 @@ def lfric_stepper(
     bcs: list[DirichletBC],
     solver_parameters: dict,
     convergence_test: EnergyNormConvergence,
+    schur_complement: bool = False,
 ) -> StageValueTimeStepper:
     """Create a stage-value Runge–Kutta stepper whose Newton solver stops on `convergence_test`.
 
@@ -559,6 +676,10 @@ def lfric_stepper(
         PETSc options for the stage solver, for example :data:`lfric_solver_parameters`.
     convergence_test : EnergyNormConvergence
         SNES convergence test for Newton's method.
+    schur_complement : bool
+        Whether to precondition with :func:`lfric_schur_complement` of the
+        stage Jacobian of `Jp`, for example with the options from
+        :func:`lfric_schur_solver_parameters`.
 
     Returns
     -------
@@ -578,6 +699,19 @@ def lfric_stepper(
         options_prefix="lfric_", solver_parameters=solver_parameters,
         form_compiler_parameters={"max_quadrature_degree": max_quadrature_degree},
     )
+    if schur_complement:
+        # The Schur complement is formed from the stage Jacobian, which
+        # Irksome builds, so the stage problem is solved with a new preconditioner.
+        problem = stepper.problem
+        stepper.problem = NonlinearVariationalProblem(
+            problem.F, problem.u, bcs=problem.bcs, J=problem.J,
+            Jp=lfric_schur_complement(problem.Jp, problem.bcs),
+            form_compiler_parameters=problem.form_compiler_parameters,
+        )
+        stepper.solver = NonlinearVariationalSolver(
+            stepper.problem, solver_parameters=solver_parameters, options_prefix="lfric_",
+            appctx=stepper.appctx,
+        )
     stepper.solver.snes.setConvergenceTest(convergence_test)
     return stepper
 
@@ -647,6 +781,7 @@ def main() -> None:
     timestep = options.getReal("dt", 2.0)
     steps = options.getInt("steps", 5)
     method = options.getString("method", "radau")
+    preconditioner = options.getString("preconditioner", "schur")
     amplitude = options.getReal("amplitude", 0.25)
     buoyancy_frequency = options.getReal("brunt_vaisala", 0.01)
     parameters = AtmosphereParameters()
@@ -695,11 +830,20 @@ def main() -> None:
     length_scale = float(scales.length)
     scaled_depth = depth / length_scale
 
+    # Multigrid coarsens the base mesh, and keeps the layers.
+    levels = options.getInt("levels", 1)
+    if levels < 0:
+        raise ValueError("The number of multigrid levels must be nonnegative.")
     if geometry == "cartesian":
         cells = options.getInt("cells", 6)
+        if cells % 2**levels:
+            raise ValueError(f"-cells must be divisible by 2**levels = {2**levels}.")
         width = domain_size / length_scale
-        base = PeriodicRectangleMesh(cells, cells, width, width, quadrilateral=True)
-        mesh = ExtrudedMesh(base, layers, layer_height=scaled_depth / layers)
+        base = PeriodicRectangleMesh(cells // 2**levels, cells // 2**levels, width, width, quadrilateral=True)
+        hierarchy = ExtrudedMeshHierarchy(
+            MeshHierarchy(base, levels), scaled_depth, base_layer=layers, refinement_ratio=1,
+        )
+        mesh = hierarchy[-1]
         coordinates = SpatialCoordinate(mesh)
         height = coordinates[2]
         horizontal_distance_sq = (
@@ -707,9 +851,15 @@ def main() -> None:
         ) / (width / 4)**2
     else:
         refinement = options.getInt("refinement", 1)
+        if refinement < levels:
+            raise ValueError("-refinement must be at least -levels.")
         radius = domain_size / length_scale
-        base = CubedSphereMesh(radius, refinement_level=refinement)
-        mesh = ExtrudedMesh(base, layers, layer_height=scaled_depth / layers, extrusion_type="radial")
+        base = CubedSphereMesh(radius, refinement_level=refinement - levels)
+        hierarchy = ExtrudedMeshHierarchy(
+            MeshHierarchy(base, levels), scaled_depth, base_layer=layers, refinement_ratio=1,
+            extrusion_type="radial",
+        )
+        mesh = hierarchy[-1]
         coordinates = SpatialCoordinate(mesh)
         radial_distance = sqrt(inner(coordinates, coordinates))
         # Use layer heights at the vertices so the lower boundary is at zero height.
@@ -730,9 +880,15 @@ def main() -> None:
     dt = Constant(timestep / time_scale)
     F, Jp = lfric_forms(state, background, scales, rotation)
     convergence_test = EnergyNormConvergence(space, background, scales, dt)
+    if preconditioner == "schur":
+        solver_parameters = lfric_schur_solver_parameters(tableau.num_stages)
+    elif preconditioner == "lu":
+        solver_parameters = lfric_solver_parameters
+    else:
+        raise ValueError(f"Unknown -preconditioner {preconditioner!r}. Choose schur or lu.")
     stepper = lfric_stepper(
         state, F, Jp, t, dt, tableau, lfric_boundary_conditions(space),
-        lfric_solver_parameters, convergence_test,
+        solver_parameters, convergence_test, schur_complement=preconditioner == "schur",
     )
     fields = state.subfunctions
     u, rho = fields[:2]
