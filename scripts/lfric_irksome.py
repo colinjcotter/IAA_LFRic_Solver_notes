@@ -6,9 +6,14 @@ equation and weak equation of state of Melvin et al. (2019,
 doi:10.1002/qj.3501, sections 2 and 4.4), with centred facet fluxes in a
 semi-discrete finite element residual. A stiffly accurate Runge–Kutta
 method enforces the nonlinear equation of state at the end of each step.
-Irksome uses a frozen hydrostatic linearisation to precondition the stage
-Jacobian, following the reference-state approximation in Maynard et al.
-(2020, doi:10.1002/qj.3880, section 3.3).
+Newton's method applies the exact stage Jacobian matrix-free. GMRES is
+preconditioned by the Jacobian at the resting hydrostatic background,
+factorized once per run. Newton stops on the dual norm of the stage
+residual in the background energy inner product, so the stopping test is the
+same whatever units the fields are stored in. Maynard et al. (2020, doi:10.1002/qj.3880,
+section 3.3) linearise about a resting reference state in the same way.
+They differ in two ways. They use that operator as the Newton matrix itself
+(a quasi-Newton method), and they update the reference state every time step.
 
 With Firedrake and Irksome installed, run these commands from the directory
 containing this script. The Cartesian case puts a warm perturbation in a
@@ -25,8 +30,7 @@ Add -nondimensional to solve for variables divided by reference scales:
 the domain width or sphere radius for length, the background potential
 temperature, the speed sqrt(cp * theta_background) and the density
 reference_pressure / (gas_constant * theta_background). Inputs and printed
-output stay in SI units. The solver balances the equation residuals using
-the reference scales in either case.
+output stay in SI units.
 Select -method radau (default), alexander or backward_euler.
 For Radau IIA, -stages sets the number of stages (default 1).
 Set -amplitude 0 for a state at rest. Set -rotation to a comma-separated
@@ -34,9 +38,13 @@ vector in rad/s. The physical options are -gravity, -cp, -gas_constant,
 -reference_pressure and -theta_background. Add -pvd to write the
 total fields to output/lfric_irksome.pvd, using the simulation's
 mesh and field scales and recording time in seconds. Prefix solver
-options with -lfric_, for example -lfric_ksp_monitor.
+options with -lfric_, for example -lfric_ksp_monitor. The Newton
+tolerance -lfric_snes_atol is relative to the background energy norm.
 """
 
+import math
+
+import numpy
 from firedrake import *
 from irksome import Alexander, BackwardEuler, Dt, RadauIIA, TimeStepper
 from irksome.stage_value import StageValueTimeStepper
@@ -197,6 +205,45 @@ def lfric_space(mesh: MeshGeometry) -> UFLFunctionSpace:
     return V * Q * T * Q
 
 
+def hydrostatic_profile(
+    height: Expr,
+    scales: ReferenceScales,
+    buoyancy_frequency: float,
+) -> tuple[Expr, Expr]:
+    """Return the potential temperature and Exner pressure of a resting hydrostatic state.
+
+    The state has constant buoyancy frequency and satisfies
+    :math:`c_p \\theta \\partial_z \\Pi = -g` exactly.
+
+    Parameters
+    ----------
+    height : ufl.core.expr.Expr
+        Height above the lower boundary in units of the length scale.
+    scales : ReferenceScales
+        Reference scales and the physical constants for the dry atmosphere.
+    buoyancy_frequency : float
+        Brunt–Väisälä frequency in 1/s. Zero gives an isentropic profile.
+
+    Returns
+    -------
+    tuple[ufl.core.expr.Expr, ufl.core.expr.Expr]
+        Potential temperature in units of `scales` and the Exner pressure.
+    """
+    parameters = scales.parameters
+    gravity = parameters.gravity
+    cp = parameters.cp
+    theta_surface = parameters.theta_background
+    z = height * scales.length
+    if buoyancy_frequency > 0:
+        n_sq = Constant(buoyancy_frequency**2)
+        theta_expr = theta_surface * exp(n_sq * z / gravity)
+        exner_expr = 1 + gravity**2 / (cp * theta_surface * n_sq) * (exp(-n_sq * z / gravity) - 1)
+    else:
+        theta_expr = theta_surface
+        exner_expr = 1 - gravity * z / (cp * theta_surface)
+    return theta_expr / scales.temperature, exner_expr
+
+
 def hydrostatic_background(
     space: UFLFunctionSpace,
     height: Expr,
@@ -222,24 +269,13 @@ def hydrostatic_background(
         Background density, potential temperature and Exner pressure, in units of `scales`.
     """
     parameters = scales.parameters
-    gravity = parameters.gravity
-    cp = parameters.cp
-    theta_surface = parameters.theta_background
-    z = height * scales.length
-    if buoyancy_frequency > 0:
-        n_sq = Constant(buoyancy_frequency**2)
-        theta_expr = theta_surface * exp(n_sq * z / gravity)
-        exner_expr = 1 + gravity**2 / (cp * theta_surface * n_sq) * (exp(-n_sq * z / gravity) - 1)
-    else:
-        theta_expr = theta_surface
-        exner_expr = 1 - gravity * z / (cp * theta_surface)
-
+    theta_expr, exner_expr = hydrostatic_profile(height, scales, buoyancy_frequency)
     Q = space.sub(1).collapse()
     T = space.sub(2).collapse()
     rho_b = Function(Q, name="background_density")
     theta_b = Function(T, name="background_potential_temperature")
     exner_b = Function(Q, name="background_exner")
-    theta_b.interpolate(theta_expr / scales.temperature)
+    theta_b.interpolate(theta_expr)
     exner_b.interpolate(exner_expr)
     # The cell mean of theta makes the background satisfy the weak equation of state.
     theta_mean = project(theta_b, Q)
@@ -252,9 +288,15 @@ def lfric_forms(
     background: tuple[Function, Function, Function],
     scales: ReferenceScales,
     rotation: tuple[float, float, float],
-    reference_scales: ReferenceScales,
 ) -> tuple[Form, Form]:
-    """Return the nonlinear residual and its frozen hydrostatic linearisation.
+    """Return the nonlinear residual and a form for its preconditioner.
+
+    The second form `Jp` is affine in the state. Its Jacobian equals the
+    Jacobian of `F` at the resting hydrostatic background
+    (0, rho_b, theta_b, exner_b). Only that Jacobian is used, so the value of
+    `Jp` itself is meaningless: it does not vanish at the background.
+    Linearising about zero velocity removes the velocity advection and the
+    transport of density and potential temperature perturbations.
 
     Parameters
     ----------
@@ -267,31 +309,20 @@ def lfric_forms(
         Reference scales and the physical constants for the dry atmosphere.
     rotation : tuple[float, float, float]
         Rotation vector in radians per second.
-    reference_scales : ReferenceScales
-        Characteristic scales used to weight the Runge–Kutta residuals.
 
     Returns
     -------
     tuple[ufl.Form, ufl.Form]
         The one-forms F and Jp passed to Irksome. Both include the equation
-        of state as an algebraic constraint.
+        of state as an algebraic constraint. Irksome differentiates the
+        stage form of Jp to assemble the preconditioning matrix. Each
+        equation is tested with the plain test functions of `space`, so a
+        source term is added to F as an ordinary one-form.
     """
     space = state.function_space()
     mesh = space.mesh()
     u, rho, theta, exner = split(state)
-    # Scale the stage residuals to reference units. The H(div) test basis
-    # carries an inverse area factor, and the algebraic row carries a timestep.
-    length_ratio = float(scales.length / reference_scales.length)
-    speed_ratio = float(scales.speed / reference_scales.speed)
-    density_ratio = float(scales.density / reference_scales.density)
-    temperature_ratio = float(scales.temperature / reference_scales.temperature)
-    weights = (
-        length_ratio * speed_ratio,
-        length_ratio**3 * density_ratio,
-        length_ratio**3 * temperature_ratio,
-        length_ratio**4 / speed_ratio,
-    )
-    v, q, w, sigma = (Constant(weight) * test for weight, test in zip(weights, TestFunctions(space)))
+    v, q, w, sigma = TestFunctions(space)
     rho_b, theta_b, exner_b = background
     normal = FacetNormal(mesh)
     dS_vh = dS_v + dS_h
@@ -299,27 +330,24 @@ def lfric_forms(
     # 2 Omega in units of the inverse time scale.
     coriolis_vector = 2 * scales.time * as_vector(rotation)
 
-    time_and_rotation = (
-        inner(Dt(u), v)
-        + inner(Dt(rho), q)
-        + inner(Dt(theta), w)
-        + inner(cross(coriolis_vector, u), v)
-    ) * dx
+    F_time = (inner(Dt(u), v) + inner(Dt(rho), q) + inner(Dt(theta), w)) * dx
+    # Name the mesh: the integrand simplifies to zero without rotation.
+    F_coriolis = inner(cross(coriolis_vector, u), v) * dx(domain=mesh)
 
-    def pressure_gradient(temperature, pressure):
+    def F_pressure(temperature, pressure):
         # The facet term vanishes across layer interfaces where theta is continuous.
         return cp * (
             -inner(pressure, div(temperature * v)) * dx
             + inner(avg(pressure), jump(temperature * v, normal)) * dS_v
         )
 
-    def density_transport(density):
+    def F_continuity(density):
         return (
             -inner(density * u, grad(q)) * dx
             + inner(avg(density) * avg(u), jump(q, normal)) * dS_vh
         )
 
-    def temperature_transport(temperature):
+    def F_theta_advection(temperature):
         return (
             -inner(temperature, div(w * u)) * dx
             + inner(avg(temperature), jump(w * u, normal)) * dS_vh
@@ -328,7 +356,7 @@ def lfric_forms(
     # Use the cell curl with its centred tangential jump correction for
     # vorticity, and integrate the kinetic energy gradient by parts.
     circulation_test = cross(u, v)
-    velocity_advection = (
+    F_momentum_advection = (
         (inner(curl(u), circulation_test) - 0.5 * inner(u, u) * div(v)) * dx
         - inner(cross(normal('+'), jump(u)), avg(circulation_test)) * dS_vh
     )
@@ -351,57 +379,186 @@ def lfric_forms(
     # Subtract the discrete background pressure force to balance gravity
     # exactly at the hydrostatic equilibrium.
     F = (
-        time_and_rotation
-        + pressure_gradient(theta, exner)
-        - pressure_gradient(theta_b, exner_b)
-        + density_transport(rho)
-        + temperature_transport(theta)
-        + velocity_advection
+        F_time
+        + F_coriolis
+        + F_pressure(theta, exner)
+        - F_pressure(theta_b, exner_b)
+        + F_continuity(rho)
+        + F_theta_advection(theta)
+        + F_momentum_advection
         + F_eos
     )
-    # Irksome differentiates this form with respect to the stage unknowns.
-    # The resulting operator uses the fixed hydrostatic coefficients.
+    # Each term is the derivative of the matching term of F at the background,
+    # written as an affine form. Its Jacobian does not depend on the state.
     Jp = (
-        time_and_rotation
-        + pressure_gradient(theta_b, exner)
-        + pressure_gradient(theta, exner_b)
-        + density_transport(rho_b)
-        + temperature_transport(theta_b)
+        F_time
+        + F_coriolis
+        + F_pressure(theta_b, exner)
+        + F_pressure(theta, exner_b)
+        + F_continuity(rho_b)
+        + F_theta_advection(theta_b)
         + Jp_eos
     )
     return F, Jp
 
 
+class EnergyNormConvergence:
+    """SNES convergence test on the energy dual norm of the Runge–Kutta stage residual.
+
+    The stage residual of each field is weighted by the background energy
+    density per unit squared change in that field:
+
+    - velocity: rho_b, from the kinetic energy;
+    - density: c_s**2 / rho_b, from the acoustic energy;
+    - potential temperature: rho_b * cp * exner_b / theta_b, from the
+      thermal energy at fixed pressure;
+    - equation of state: gamma * p_b / dt**2. A residual r of the equation of
+      state is a pressure mismatch gamma * p_b * r, and its stage row
+      carries a factor dt.
+
+    Here p_b = kappa * cp * rho_b * exner_b * theta_b is the background
+    pressure and c_s**2 = gamma * p_b / rho_b. The dual norm replaces each
+    mass matrix by its diagonal, which is spectrally equivalent to it
+    independently of the mesh size, so ``||R||**2 = sum_i w_i R_i**2 / m_i**2``,
+    where w_i and m_i are the diagonals of the weighted and unweighted mass
+    matrices. The norm is in
+    units of the square root of energy, so its relative decrease does not
+    depend on the units of the fields.
+
+    Newton converges when the norm falls below ``snes_rtol`` times its
+    initial value, or below ``snes_atol`` times the square root of the
+    background energy ``gamma * p_b`` integrated over the domain.
+
+    The stage residual holds each stage's fields in the order of `space`, so
+    the weights of the stage residual repeat the weights of `space` once per stage.
+
+    Parameters
+    ----------
+    space : ufl.FunctionSpace
+        Space returned by :func:`lfric_space`.
+    background : tuple[firedrake.Function, firedrake.Function, firedrake.Function]
+        Background density, potential temperature and Exner pressure.
+    scales : ReferenceScales
+        Units of the fields and the physical constants for the dry atmosphere.
+    dt : firedrake.Constant
+        Step size in units of the time scale. The weights use its value at construction.
+    """
+
+    def __init__(
+        self,
+        space: UFLFunctionSpace,
+        background: tuple[Function, Function, Function],
+        scales: ReferenceScales,
+        dt: Constant,
+    ) -> None:
+        rho_b, theta_b, exner_b = background
+        exponent = scales.parameters.exner_exponent
+        kappa = 1 / (1 + exponent)
+        gamma = (1 + exponent) / exponent
+        cp = scales.scaled_cp
+        pressure_b = kappa * cp * rho_b * exner_b * theta_b
+        weights = (
+            rho_b,
+            gamma * pressure_b / rho_b**2,
+            rho_b * cp * exner_b / theta_b,
+            gamma * pressure_b / dt**2,
+        )
+        trials = TrialFunctions(space)
+        tests = TestFunctions(space)
+        mass = assemble(sum(inner(u, v) for u, v in zip(trials, tests)) * dx, diagonal=True)
+        weighted_mass = assemble(
+            sum(weight * inner(u, v) for weight, u, v in zip(weights, trials, tests)) * dx,
+            diagonal=True,
+        )
+        field_weight = Function(space)
+        for target, m, mw in zip(field_weight.subfunctions, mass.subfunctions, weighted_mass.subfunctions):
+            target.dat.data_wo[...] = mw.dat.data_ro / m.dat.data_ro**2
+        with field_weight.dat.vec_ro as vec:
+            self.field_weight = vec.array_r.copy()
+        self.weight = None
+        self.reference = math.sqrt(assemble(gamma * pressure_b * dx))
+        self.initial = None
+
+    def norm(self, residual: PETSc.Vec) -> float:
+        """Return the energy dual norm of a stage residual vector."""
+        if self.weight is None:
+            num_stages, remainder = divmod(residual.getLocalSize(), self.field_weight.size)
+            assert remainder == 0, "The residual does not hold whole stages of the space."
+            self.weight = residual.duplicate()
+            self.weight.setArray(numpy.tile(self.field_weight, num_stages))
+        squared = residual.copy()
+        squared.pointwiseMult(residual, residual)
+        return math.sqrt(squared.dot(self.weight))
+
+    def __call__(self, snes: PETSc.SNES, iteration: int, norms: tuple[float, float, float]) -> int:
+        reasons = PETSc.SNES.ConvergedReason
+        energy = self.norm(snes.getFunction()[0])
+        if not math.isfinite(energy):
+            return reasons.DIVERGED_FNORM_NAN
+        rtol, atol, _, _ = snes.getTolerances()
+        if iteration == 0:
+            self.initial = energy
+        if energy <= atol * self.reference:
+            return reasons.CONVERGED_FNORM_ABS
+        if iteration > 0 and energy <= rtol * self.initial:
+            return reasons.CONVERGED_FNORM_RELATIVE
+        return reasons.CONVERGED_ITERATING
+
+
+# Newton with the exact Jacobian applied matrix-free, preconditioned by an LU
+# factorization of the Jacobian of Jp. The tolerances are for EnergyNormConvergence.
+lfric_solver_parameters = {
+    "mat_type": "matfree",
+    "pmat_type": "aij",
+    "snes_type": "newtonls",
+    # Accept roundoff relative to the background energy at equilibrium.
+    "snes_atol": 1e-14,
+    "snes_converged_reason": None,
+    # The Jacobian of Jp is constant at a fixed timestep, so factorize it once per run.
+    "snes_lag_preconditioner": -2,
+    "snes_lag_preconditioner_persists": True,
+    "ksp_type": "gmres",
+    "ksp_converged_reason": None,
+    "pc_type": "lu",
+    "pc_factor_mat_solver_type": "mumps",
+}
+
+
 def lfric_stepper(
     state: Function,
-    background: tuple[Function, Function, Function],
-    scales: ReferenceScales,
-    rotation: tuple[float, float, float],
+    F: Form,
+    Jp: Form,
     t: Constant,
     dt: Constant,
     tableau: ButcherTableau,
-    reference_scales: ReferenceScales,
+    bcs: list[DirichletBC],
+    solver_parameters: dict,
+    convergence_test: EnergyNormConvergence,
 ) -> StageValueTimeStepper:
-    """Create a Runge–Kutta stepper with impermeable upper and lower boundaries.
+    """Create a stage-value Runge–Kutta stepper whose Newton solver stops on `convergence_test`.
 
     Parameters
     ----------
     state : firedrake.Function
-        Initial total fields to update in place, in units of `scales`.
-    background : tuple[firedrake.Function, firedrake.Function, firedrake.Function]
-        Background density, potential temperature and Exner pressure.
-    scales : ReferenceScales
-        Reference scales and the physical constants for the dry atmosphere.
-    rotation : tuple[float, float, float]
-        Rotation vector in radians per second.
+        Initial fields to update in place.
+    F : ufl.Form
+        Semi-discrete residual, for example from :func:`lfric_forms` with any
+        source terms added.
+    Jp : ufl.Form
+        Form whose Jacobian preconditions the stage Jacobian.
     t : firedrake.Constant
-        Time at the start of a step, in units of the time scale.
+        Time at the start of a step.
     dt : firedrake.Constant
-        Step size in units of the time scale.
+        Step size. Keep it fixed: the preconditioner and the stopping test
+        use its initial value.
     tableau : irksome.tableaux.ButcherTableaux.ButcherTableau
         Stiffly accurate Runge–Kutta tableau.
-    reference_scales : ReferenceScales
-        Characteristic scales used to weight the Runge–Kutta residuals.
+    bcs : list[firedrake.DirichletBC]
+        Boundary conditions on `state`.
+    solver_parameters : dict
+        PETSc options for the stage solver, for example :data:`lfric_solver_parameters`.
+    convergence_test : EnergyNormConvergence
+        SNES convergence test for Newton's method.
 
     Returns
     -------
@@ -410,35 +567,35 @@ def lfric_stepper(
     """
     if not tableau.is_stiffly_accurate:
         raise ValueError("The Runge–Kutta method must be stiffly accurate to enforce the endpoint constraints.")
-    V = state.function_space().sub(0)
-    bcs = [DirichletBC(V, 0, lid) for lid in ("bottom", "top")]
     # The polynomial terms are at most quadratic in the state. Allow extra
     # quadrature for the non-affine spherical cells and the Exner power law.
-    degree = V.ufl_element().embedded_superdegree
+    degree = state.function_space().sub(0).ufl_element().embedded_superdegree
     max_quadrature_degree = 3 * degree + 3
-    F, Jp = lfric_forms(state, background, scales, rotation, reference_scales)
-    solver_parameters = {
-        "mat_type": "matfree",
-        "pmat_type": "aij",
-        "snes_type": "newtonls",
-        # Accept roundoff in the reference-scaled residual at equilibrium.
-        "snes_atol": 1e-16,
-        "snes_converged_reason": None,
-        # The fixed background and timestep allow one factorization per run.
-        "snes_lag_preconditioner": -2,
-        "snes_lag_preconditioner_persists": True,
-        "ksp_type": "gmres",
-        "ksp_converged_reason": None,
-        "pc_type": "lu",
-        "pc_factor_mat_solver_type": "mumps",
-    }
     # Stage values with IA coupling keep the nonlinear spatial terms local to
     # each stage. Stiff accuracy carries the last stage's constraints to the endpoint.
-    return TimeStepper(
+    stepper = TimeStepper(
         F, tableau, t, dt, state, stage_type="value", splitting=IA, bcs=bcs, Jp=Jp,
         options_prefix="lfric_", solver_parameters=solver_parameters,
         form_compiler_parameters={"max_quadrature_degree": max_quadrature_degree},
     )
+    stepper.solver.snes.setConvergenceTest(convergence_test)
+    return stepper
+
+
+def lfric_boundary_conditions(space: UFLFunctionSpace) -> list[DirichletBC]:
+    """Return impermeable conditions on the velocity at the lower and upper boundaries.
+
+    Parameters
+    ----------
+    space : ufl.FunctionSpace
+        Space returned by :func:`lfric_space`.
+
+    Returns
+    -------
+    list[firedrake.DirichletBC]
+        Zero normal velocity on the bottom and top of the extruded mesh.
+    """
+    return [DirichletBC(space.sub(0), 0, lid) for lid in ("bottom", "top")]
 
 
 def set_initial_condition(
@@ -531,9 +688,8 @@ def main() -> None:
         raise ValueError(f"Unknown -geometry {geometry!r}. Choose cartesian or sphere.")
 
     # The default scales of one keep the mesh and the state in SI units.
-    reference_scales = ReferenceScales.dimensionless(parameters, domain_size)
     if options.getBool("nondimensional", False):
-        scales = reference_scales
+        scales = ReferenceScales.dimensionless(parameters, domain_size)
     else:
         scales = ReferenceScales(parameters)
     length_scale = float(scales.length)
@@ -572,7 +728,12 @@ def main() -> None:
     speed_scale = float(scales.speed)
     t = Constant(0.0)
     dt = Constant(timestep / time_scale)
-    stepper = lfric_stepper(state, background, scales, rotation, t, dt, tableau, reference_scales)
+    F, Jp = lfric_forms(state, background, scales, rotation)
+    convergence_test = EnergyNormConvergence(space, background, scales, dt)
+    stepper = lfric_stepper(
+        state, F, Jp, t, dt, tableau, lfric_boundary_conditions(space),
+        lfric_solver_parameters, convergence_test,
+    )
     fields = state.subfunctions
     u, rho = fields[:2]
     output = None
