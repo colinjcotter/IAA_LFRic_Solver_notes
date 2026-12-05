@@ -1,7 +1,4 @@
-"""Test the LFRic residual, its preconditioner and its convergence.
-
-Run with pytest from the directory containing this file.
-"""
+"""Tests of the LFRic residual, its preconditioner and its convergence."""
 
 import math
 import subprocess
@@ -32,7 +29,7 @@ from lfric_irksome import (
 
 
 class DropTimeDerivatives(MultiFunction):
-    """UFL transformer that replaces every Irksome time derivative with zero."""
+    """Transformer that replaces every time derivative with zero."""
 
     expr = MultiFunction.reuse_if_untouched
 
@@ -48,10 +45,7 @@ def drop_time_derivatives(form):
 @pytest.mark.parametrize("nondimensional", [False, True])
 @pytest.mark.parametrize("buoyancy_frequency", [0.0, 0.01])
 def test_preconditioner_is_jacobian_at_rest(geometry, nondimensional, buoyancy_frequency):
-    """The Jacobian of Jp equals the Jacobian of F at the hydrostatic background.
-
-    The time derivative terms are identical in both forms, so they are dropped.
-    """
+    """The Jacobian of Jp equals the Jacobian of F at the hydrostatic background."""
     parameters = AtmosphereParameters()
     domain_size = 1000.0 if geometry == "cartesian" else 6.37122e6
     scales = ReferenceScales.dimensionless(parameters, domain_size) if nondimensional else ReferenceScales(parameters)
@@ -99,19 +93,7 @@ MMS_FINAL_TIME = 2.5
 
 
 def manufactured_solution(x, t, scales):
-    """Return a smooth solution of the forced equations in units of `scales`.
-
-    The fields are periodic in x, independent of y, and have zero vertical
-    velocity at the top and bottom of a cube of side `MMS_WIDTH`. The
-    perturbations from a hydrostatic background vary in time as cos(omega t),
-    and the Exner pressure satisfies the equation of state exactly.
-
-    Returns
-    -------
-    tuple
-        The exact (u, rho, theta, exner), the time derivatives of u, rho and
-        theta, and the analytic background potential temperature and Exner pressure.
-    """
+    """Return a smooth solution of the forced equations, its time derivatives and its background."""
     side = MMS_WIDTH / scales.length
     X = 2 * pi * x[0] / side
     Z = pi * x[2] / side
@@ -138,11 +120,7 @@ def manufactured_solution(x, t, scales):
 
 
 def manufactured_forcing(x, t, scales):
-    """Return the sources that make :func:`manufactured_solution` exact.
-
-    Each source is the strong form of the equation that `lfric_forms`
-    discretizes. Gravity enters through the background pressure force.
-    """
+    """Return the sources that make :func:`manufactured_solution` exact."""
     (u, rho, theta, exner), (du, drho, dtheta), (theta_b, exner_b) = manufactured_solution(x, t, scales)
     coriolis = 2 * scales.time * as_vector(MMS_ROTATION)
     force_u = (
@@ -155,13 +133,7 @@ def manufactured_forcing(x, t, scales):
 
 
 def manufactured_errors(cells, nondimensional):
-    """Advance the manufactured solution and return L2 errors in each field.
-
-    Returns the error against the exact solution, the error against its L2
-    projection onto the discrete space, and the numbers of Newton and
-    linear iterations. The projection error removes the best approximation
-    error, which hides mistakes in the dynamics.
-    """
+    """Advance the manufactured solution and return its errors and iteration counts."""
     parameters = AtmosphereParameters()
     scales = ReferenceScales.dimensionless(parameters, MMS_WIDTH) if nondimensional else ReferenceScales(parameters)
     side = MMS_WIDTH / float(scales.length)
@@ -210,12 +182,7 @@ def manufactured_errors(cells, nondimensional):
 
 @pytest.mark.parametrize("nondimensional", [False, True])
 def test_manufactured_solution_convergence(nondimensional):
-    """The forced nonlinear solution converges at the expected rates.
-
-    The lowest-order spaces give first-order total errors. The centred
-    fluxes on a uniform mesh make the error against the L2 projection
-    second order.
-    """
+    """The errors converge at first order, and at second order against the L2 projection."""
     levels = (4, 8, 16)
     errors = [manufactured_errors(cells, nondimensional)[:2] for cells in levels]
     (coarse_total, coarse_projected), (fine_total, fine_projected) = errors[-2:]
@@ -227,12 +194,7 @@ def test_manufactured_solution_convergence(nondimensional):
 
 
 def test_manufactured_solution_unit_invariance():
-    """SI and dimensionless fields take the same Newton iterations and give the same errors.
-
-    The Newton test uses the energy norm, so its decisions do not depend on
-    the units of the fields. GMRES stops on the preconditioned residual,
-    which is in units of the unknowns, so its iteration count may differ.
-    """
+    """SI and dimensionless fields take the same Newton iterations and give the same errors."""
     si_total, _, (si_newton, _) = manufactured_errors(4, nondimensional=False)
     nd_total, _, (nd_newton, _) = manufactured_errors(4, nondimensional=True)
     assert si_newton == nd_newton
@@ -247,11 +209,7 @@ def test_manufactured_solution_unit_invariance():
 
 @pytest.mark.parametrize("stages", [1, 2])
 def test_schur_complement_preconditioner_gives_lu_solution(stages):
-    """A step preconditioned by multigrid on the Helmholtz operator matches a step preconditioned by LU.
-
-    The preconditioner changes only the Krylov iterations, so both
-    steps solve the same stage equations to the Newton tolerance.
-    """
+    """A step preconditioned by Helmholtz multigrid matches a step preconditioned by LU."""
     parameters = AtmosphereParameters()
     scales = ReferenceScales(parameters)
     width = 1000.0
@@ -290,6 +248,7 @@ def test_schur_complement_preconditioner_gives_lu_solution(stages):
 
 
 def test_spherical_multigrid_step(tmp_path):
+    """The script takes a multigrid-preconditioned step on the cubed sphere."""
     script = Path(__file__).with_name("lfric_irksome.py").resolve()
     result = subprocess.run(
         [sys.executable, str(script), "-geometry", "sphere", "-refinement", "3", "-steps", "1",
