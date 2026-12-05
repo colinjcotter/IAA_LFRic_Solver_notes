@@ -15,7 +15,7 @@ Options                                                         [default]
     -cells, -width      cells per side, side in m               [6, 1000]
     -refinement         cubed sphere refinement level           [1]
     -radius             sphere radius in m                      [6371220]
-    -layers, -height    vertical layers, depth in m             [8, 1500]
+    -layers, -depth     vertical layers, depth in m             [8, 1500]
     -levels             horizontal multigrid coarsenings        [1]
     -method             radau | alexander | backward_euler      [radau]
     -stages             Radau IIA stages                        [1]
@@ -26,12 +26,11 @@ Options                                                         [default]
     -rotation           rotation vector in rad/s                [0,0,0]
     -nondimensional     solve for dimensionless fields
     -pvd                write the fields to output/lfric_irksome.pvd
-    -gravity, -cp, -gas_constant, -reference_pressure, -theta_background
+    -gravity, -cp, -gas_constant, -reference_pressure, -theta_surface
     -lfric_*            solver options, e.g. -lfric_ksp_monitor
 """
 
 import math
-from functools import partial
 
 import numpy
 from firedrake import *
@@ -53,13 +52,13 @@ class AtmosphereParameters:
         cp: float = 1004.5,
         gas_constant: float = 287.0,
         reference_pressure: float = 1.0e5,
-        theta_background: float = 300.0,
+        theta_surface: float = 300.0,
     ) -> None:
         self.gravity = Constant(gravity)
         self.cp = Constant(cp)
         self.gas_constant = Constant(gas_constant)
         self.reference_pressure = Constant(reference_pressure)
-        self.theta_background = Constant(theta_background)
+        self.theta_surface = Constant(theta_surface)
 
     @property
     def exner_exponent(self) -> Expr:
@@ -91,7 +90,7 @@ class ReferenceScales:
     @classmethod
     def dimensionless(cls, parameters: AtmosphereParameters, length: float) -> "ReferenceScales":
         """Return scales that make the equations dimensionless."""
-        temperature = float(parameters.theta_background)
+        temperature = float(parameters.theta_surface)
         speed = float(sqrt(parameters.cp * temperature))
         density = float(parameters.reference_pressure / (parameters.gas_constant * temperature))
         return cls(parameters, length, temperature, speed, density)
@@ -130,7 +129,7 @@ def hydrostatic_profile(
     parameters = scales.parameters
     gravity = parameters.gravity
     cp = parameters.cp
-    theta_surface = parameters.theta_background
+    theta_surface = parameters.theta_surface
     z = height * scales.length
     if buoyancy_frequency > 0:
         n_sq = Constant(buoyancy_frequency**2)
@@ -189,11 +188,11 @@ def lfric_forms(
     # use dx(mesh) to avoid 0*dx
     F_coriolis = inner(cross(coriolis_vector, u), v) * dx(domain=mesh)
 
-    def F_pressure(temperature, pressure):
+    def F_pressure(th, Pi):
         # The facet term vanishes across layer interfaces where theta is continuous.
         return cp * (
-            -inner(pressure, div(temperature * v)) * dx
-            + inner(avg(pressure), jump(temperature * v, normal)) * dS_v
+            -inner(Pi, div(th * v)) * dx
+            + inner(avg(Pi), jump(th * v, normal)) * dS_v
         )
 
     def F_continuity(density):
@@ -202,10 +201,10 @@ def lfric_forms(
             + inner(avg(density) * avg(u), jump(q, normal)) * dS_vh
         )
 
-    def F_theta_advection(temperature):
+    def F_theta_advection(th):
         return (
-            -inner(temperature, div(w * u)) * dx
-            + inner(avg(temperature), jump(w * u, normal)) * dS_vh
+            -inner(th, div(w * u)) * dx
+            + inner(avg(th), jump(w * u, normal)) * dS_vh
         )
 
     # Use the cell curl with its centred tangential jump correction for
@@ -290,50 +289,50 @@ class EnergyNormConvergence:
             sum(weight * inner(u, v) for weight, u, v in zip(weights, trials, tests)) * dx,
             diagonal=True,
         )
-        field_weight = Function(space)
-        for target, m, mw in zip(field_weight.subfunctions, mass.subfunctions, weighted_mass.subfunctions):
+        stage_weight = Function(space)
+        for target, m, mw in zip(stage_weight.subfunctions, mass.subfunctions, weighted_mass.subfunctions):
             target.dat.data_wo[...] = mw.dat.data_ro / m.dat.data_ro**2
-        with field_weight.dat.vec_ro as vec:
-            self.field_weight = vec.array_r.copy()
+        with stage_weight.dat.vec_ro as vec:
+            self.stage_weight = vec.array_r.copy()
         self.weight = None
-        self.reference = math.sqrt(assemble(gamma * pressure_b * dx))
-        self.initial = None
+        self.background_norm = math.sqrt(assemble(gamma * pressure_b * dx))
+        self.initial_norm = None
 
     def norm(self, residual: PETSc.Vec) -> float:
         """Return the energy norm of a stage residual."""
         if self.weight is None:
-            num_stages, remainder = divmod(residual.getLocalSize(), self.field_weight.size)
+            num_stages, remainder = divmod(residual.getLocalSize(), self.stage_weight.size)
             assert remainder == 0, "The residual does not hold whole stages of the space."
             self.weight = residual.duplicate()
-            self.weight.setArray(numpy.tile(self.field_weight, num_stages))
+            self.weight.setArray(numpy.tile(self.stage_weight, num_stages))
         squared = residual.copy()
         squared.pointwiseMult(residual, residual)
         return math.sqrt(squared.dot(self.weight))
 
     def __call__(self, snes: PETSc.SNES, iteration: int, norms: tuple[float, float, float]) -> int:
         reasons = PETSc.SNES.ConvergedReason
-        energy = self.norm(snes.getFunction()[0])
-        if not math.isfinite(energy):
+        residual_norm = self.norm(snes.getFunction()[0])
+        if not math.isfinite(residual_norm):
             return reasons.DIVERGED_FNORM_NAN
         rtol, atol, _, _ = snes.getTolerances()
         if iteration == 0:
-            self.initial = energy
-        if energy <= atol * self.reference:
+            self.initial_norm = residual_norm
+        if residual_norm <= atol * self.background_norm:
             return reasons.CONVERGED_FNORM_ABS
-        if iteration > 0 and energy <= rtol * self.initial:
+        if iteration > 0 and residual_norm <= rtol * self.initial_norm:
             return reasons.CONVERGED_FNORM_RELATIVE
         return reasons.CONVERGED_ITERATING
 
 
 def block(J: Form, rows: tuple[int, ...], columns: tuple[int, ...]) -> BaseForm:
     """Return the block of `J` in the fields `rows` and `columns`."""
-    v, w = J.arguments()
+    test, trial = J.arguments()
     restricted = {
         a: as_vector([
             part[k] if i % 4 in fields else 0
             for i, part in enumerate(split(a)) for k in numpy.ndindex(part.ufl_shape)
         ])
-        for a, fields in ((v, rows), (w, columns))
+        for a, fields in ((test, rows), (trial, columns))
     }
     J_block = replace(J, restricted)
     return ZeroBaseForm(J.arguments()) if J_block.empty() else J_block
@@ -343,22 +342,23 @@ def lfric_schur_complement(J_stage: Form, bcs: list[DirichletBC]) -> BaseForm:
     """Return `J_stage` with LFRic's Helmholtz operator in its Exner pressure block."""
     u, T, P = (0,), (1, 2), (3,)
     J = {(X, Y): block(J_stage, X, Y) for X in (u, T, P) for Y in (u, T, P)}
-    D = partial(DiagonalInverseMatrix, bcs=bcs, lumped=True)
+    D_T = DiagonalInverseMatrix(J[T, T], bcs=bcs, lumped=True)
 
-    J1_uu = J[u, u] - J[u, T] @ D(J[T, T]) @ J[T, u]
-    J1_uP = J[u, P] - J[u, T] @ D(J[T, T]) @ J[T, P]
-    J1_Pu = J[P, u] - J[P, T] @ D(J[T, T]) @ J[T, u]
-    J1_PP = J[P, P] - J[P, T] @ D(J[T, T]) @ J[T, P]
+    J1_uu = J[u, u] - J[u, T] @ D_T @ J[T, u]
+    J1_uP = J[u, P] - J[u, T] @ D_T @ J[T, P]
+    J1_Pu = J[P, u] - J[P, T] @ D_T @ J[T, u]
+    J1_PP = J[P, P] - J[P, T] @ D_T @ J[T, P]
     # Use the true diagonal. On the thin spherical shell, horizontal-vertical
     # entries of the Piola metric can dominate the vertical velocity row sums
-    # and make them negative. The sign of det J cancels in the mass matrix.
-    H = J1_PP - J1_Pu @ DiagonalInverseMatrix(J1_uu, bcs=bcs) @ J1_uP
+    # and make them negative.
+    D_u = DiagonalInverseMatrix(J1_uu, bcs=bcs)
+    H = J1_PP - J1_Pu @ D_u @ J1_uP
     return J_stage - J[P, P] + H
 
 
 # Newton with the exact Jacobian applied matrix-free, preconditioned by an LU
 # factorization of the Jacobian of Jp. The tolerances are for EnergyNormConvergence.
-lfric_solver_parameters = {
+direct_solver_parameters = {
     "mat_type": "matfree",
     "pmat_type": "aij",
     "snes_type": "newtonls",
@@ -535,8 +535,8 @@ def main() -> None:
     options = PETSc.Options()
     geometry = options.getString("geometry", "cartesian")
     layers = options.getInt("layers", 8)
-    depth = options.getReal("height", 1500.0)
-    timestep = options.getReal("dt", 2.0)
+    depth = options.getReal("depth", 1500.0)
+    dt_seconds = options.getReal("dt", 2.0)
     steps = options.getInt("steps", 5)
     method = options.getString("method", "radau")
     preconditioner = options.getString("preconditioner", "schur")
@@ -547,7 +547,7 @@ def main() -> None:
     parameters.cp.assign(options.getReal("cp", float(parameters.cp)))
     parameters.gas_constant.assign(options.getReal("gas_constant", float(parameters.gas_constant)))
     parameters.reference_pressure.assign(options.getReal("reference_pressure", float(parameters.reference_pressure)))
-    parameters.theta_background.assign(options.getReal("theta_background", float(parameters.theta_background)))
+    parameters.theta_surface.assign(options.getReal("theta_surface", float(parameters.theta_surface)))
     rotation = tuple(options.getRealArray("rotation", (0.0, 0.0, 0.0)))
 
     if len(rotation) != 3:
@@ -555,7 +555,7 @@ def main() -> None:
     if buoyancy_frequency < 0:
         raise ValueError("The buoyancy frequency must be nonnegative.")
     gravity = float(parameters.gravity)
-    cp_theta = float(parameters.cp) * float(parameters.theta_background)
+    cp_theta = float(parameters.cp) * float(parameters.theta_surface)
     if buoyancy_frequency > 0:
         n_sq = buoyancy_frequency**2
         top_exner = 1 + gravity**2 / (cp_theta * n_sq) * (exp(-n_sq * depth / gravity) - 1)
@@ -635,13 +635,13 @@ def main() -> None:
     time_scale = float(scales.time)
     speed_scale = float(scales.speed)
     t = Constant(0.0)
-    dt = Constant(timestep / time_scale)
+    dt = Constant(dt_seconds / time_scale)
     F, Jp = lfric_forms(state, background, scales, rotation)
     convergence_test = EnergyNormConvergence(space, background, scales, dt)
     if preconditioner == "schur":
         solver_parameters = lfric_schur_solver_parameters(tableau.num_stages)
     elif preconditioner == "lu":
-        solver_parameters = lfric_solver_parameters
+        solver_parameters = direct_solver_parameters
     else:
         raise ValueError(f"Unknown -preconditioner {preconditioner!r}. Choose schur or lu.")
     stepper = lfric_stepper(
@@ -668,7 +668,7 @@ def main() -> None:
     )
     for step in range(1, steps + 1):
         stepper.advance()
-        time_seconds = step * timestep
+        time_seconds = step * dt_seconds
         t.assign(time_seconds / time_scale)
         if output is not None:
             output.write(*fields, time=time_seconds)

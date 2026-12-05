@@ -16,12 +16,12 @@ from lfric_irksome import (
     AtmosphereParameters,
     EnergyNormConvergence,
     ReferenceScales,
+    direct_solver_parameters,
     hydrostatic_background,
     hydrostatic_profile,
     lfric_boundary_conditions,
     lfric_forms,
     lfric_schur_solver_parameters,
-    lfric_solver_parameters,
     lfric_space,
     lfric_stepper,
     set_initial_condition,
@@ -164,7 +164,7 @@ def manufactured_errors(cells, nondimensional):
     convergence_test = EnergyNormConvergence(space, background, scales, dt)
     stepper = lfric_stepper(
         state, F, Jp, t, dt, RadauIIA(2), lfric_boundary_conditions(space),
-        lfric_solver_parameters, convergence_test,
+        direct_solver_parameters, convergence_test,
     )
     for step in range(1, steps + 1):
         stepper.advance()
@@ -183,8 +183,7 @@ def manufactured_errors(cells, nondimensional):
 @pytest.mark.parametrize("nondimensional", [False, True])
 def test_manufactured_solution_convergence(nondimensional):
     """The errors converge at first order, and at second order against the L2 projection."""
-    levels = (4, 8, 16)
-    errors = [manufactured_errors(cells, nondimensional)[:2] for cells in levels]
+    errors = [manufactured_errors(cells, nondimensional)[:2] for cells in (4, 8, 16)]
     (coarse_total, coarse_projected), (fine_total, fine_projected) = errors[-2:]
     names = ("velocity", "density", "potential temperature", "Exner pressure")
     for name, coarse, fine in zip(names, coarse_total, fine_total):
@@ -232,7 +231,7 @@ def test_schur_complement_preconditioner_gives_lu_solution(stages):
         state = Function(space)
         set_initial_condition(state, background, distance, scales, 1.0)
         F, Jp = lfric_forms(state, background, scales, rotation)
-        solver_parameters = lfric_schur_solver_parameters(stages) if schur_complement else lfric_solver_parameters
+        solver_parameters = lfric_schur_solver_parameters(stages) if schur_complement else direct_solver_parameters
         solver_parameters = {**solver_parameters, "snes_rtol": 1e-12}
         stepper = lfric_stepper(
             state, F, Jp, t, dt, RadauIIA(stages), lfric_boundary_conditions(space),
