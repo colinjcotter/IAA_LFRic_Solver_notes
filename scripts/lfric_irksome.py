@@ -535,7 +535,8 @@ def lfric_schur_complement(J_stage: Form, bcs: list[DirichletBC]) -> BaseForm:
     """Return `J_stage` with the Helmholtz operator H of LFRic in its Exner pressure block.
 
     The fields are velocity u, T = (density, potential temperature) and
-    Exner pressure P. D(A) is the inverse of the row sums of A. PCFIELDSPLIT
+    Exner pressure P. The T block is lumped by row sums and the reduced
+    velocity block is approximated by its diagonal. PCFIELDSPLIT
     with ``pc_fieldsplit_schur_precondition a11`` preconditions the Schur
     complement of P by H, and multigrid rediscretizes H on each level
     (Maynard et al. 2020, doi:10.1002/qj.3880, section 3.3).
@@ -548,7 +549,10 @@ def lfric_schur_complement(J_stage: Form, bcs: list[DirichletBC]) -> BaseForm:
     J1_uP = J[u, P] - J[u, T] @ D(J[T, T]) @ J[T, P]
     J1_Pu = J[P, u] - J[P, T] @ D(J[T, T]) @ J[T, u]
     J1_PP = J[P, P] - J[P, T] @ D(J[T, T]) @ J[T, P]
-    H = J1_PP - J1_Pu @ D(J1_uu) @ J1_uP
+    # Use the true diagonal. On the thin spherical shell, horizontal-vertical
+    # entries of the Piola metric can dominate the vertical velocity row sums
+    # and make them negative. The sign of det J cancels in the mass matrix.
+    H = J1_PP - J1_Pu @ DiagonalInverseMatrix(J1_uu, bcs=bcs) @ J1_uP
     return J_stage - J[P, P] + H
 
 
@@ -638,6 +642,40 @@ def lfric_schur_solver_parameters(num_stages: int) -> dict:
             },
         },
     }
+
+
+class CubedSphereTransferManager(TransferManager):
+    """Transfer between adjacent levels using nested cubical shells."""
+
+    def __init__(self, hierarchy):
+        super().__init__()
+        self.cube_meshes = {}
+        for mesh in hierarchy:
+            x = SpatialCoordinate(mesh)
+            # At each vertex, the largest absolute component on the cube
+            # equals the spherical radius of that layer. This puts fine and
+            # coarse cells in the same shell between planar cube faces.
+            max_component = max_value(max_value(abs(x[0]), abs(x[1])), abs(x[2]))
+            coordinates = Function(mesh.coordinates.function_space())
+            coordinates.interpolate(x * sqrt(inner(x, x)) / max_component)
+            self.cube_meshes[mesh] = Mesh(coordinates)
+
+    def _on_cube(self, field):
+        space = field.function_space()
+        if len(space) > 1:
+            return field  # TransferManager recurses into mixed subfunctions.
+        mesh = self.cube_meshes.get(space.mesh())
+        if mesh is None:
+            return field
+        # The meshes share their topology and dof layout. Assembly and output
+        # continue to use the original spherical coordinates.
+        return Function(space.collapse().reconstruct(mesh=mesh), val=field.dat)
+
+    def op(self, source, target, transfer_op):
+        super().op(self._on_cube(source), self._on_cube(target), transfer_op)
+
+    def restrict(self, source, target):
+        super().restrict(self._on_cube(source), self._on_cube(target))
 
 
 def lfric_stepper(
@@ -890,6 +928,8 @@ def main() -> None:
         state, F, Jp, t, dt, tableau, lfric_boundary_conditions(space),
         solver_parameters, convergence_test, schur_complement=preconditioner == "schur",
     )
+    if geometry == "sphere" and preconditioner == "schur" and levels:
+        stepper.solver.set_transfer_manager(CubedSphereTransferManager(hierarchy))
     fields = state.subfunctions
     u, rho = fields[:2]
     output = None

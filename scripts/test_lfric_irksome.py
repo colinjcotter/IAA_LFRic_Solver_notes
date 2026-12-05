@@ -4,6 +4,9 @@ Run with pytest from the directory containing this file.
 """
 
 import math
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import ufl
@@ -284,3 +287,14 @@ def test_schur_complement_preconditioner_gives_lu_solution(stages):
     schur, lu = states
     for field_schur, field_lu in zip(schur.subfunctions, lu.subfunctions):
         assert errornorm(field_lu, field_schur) <= 1e-8 * norm(field_lu)
+
+
+def test_spherical_multigrid_step(tmp_path):
+    script = Path(__file__).with_name("lfric_irksome.py").resolve()
+    result = subprocess.run(
+        [sys.executable, str(script), "-geometry", "sphere", "-refinement", "3", "-steps", "1",
+         "-lfric_ksp_max_it", "50"],
+        cwd=tmp_path, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "t = 2 s" in result.stdout
